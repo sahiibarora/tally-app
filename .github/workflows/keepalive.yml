@@ -15,10 +15,24 @@ jobs:
     steps:
       - name: Ping the app (retries while Render wakes up)
         run: |
-          curl --fail --silent --show-error \
-            --max-time 120 \
-            --retry 6 --retry-delay 20 --retry-all-errors \
-            --output response.json \
-            https://tally-app-knot.onrender.com/api/health/
-          cat response.json
-          grep -q '"status":"ok"' response.json
+          # Render free tier can take a minute or more to wake, and while it
+          # wakes it may serve a loading page with HTTP 200, so curl can
+          # succeed while the body is not the health JSON yet. Retry the
+          # whole curl+grep check, not just curl, until the app answers ok.
+          for attempt in $(seq 1 10); do
+            echo "Attempt $attempt/10"
+            if curl --fail --silent --show-error \
+                 --max-time 120 \
+                 --output response.json \
+                 https://tally-app-knot.onrender.com/api/health/ \
+               && grep -q '"status":"ok"' response.json; then
+              cat response.json
+              echo "Health check passed on attempt $attempt"
+              exit 0
+            fi
+            echo "Not ready yet, waiting 30s..."
+            sleep 30
+          done
+          echo "Health check failed after 10 attempts"
+          cat response.json || true
+          exit 1
