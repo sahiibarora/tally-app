@@ -11,28 +11,48 @@ on:
 jobs:
   ping:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
-      - name: Ping the app (retries while Render wakes up)
+      - name: Ping the app (gentle retries while Render wakes up)
         run: |
-          # Render free tier can take a minute or more to wake, and while it
-          # wakes it may serve a loading page with HTTP 200, so curl can
-          # succeed while the body is not the health JSON yet. Retry the
-          # whole curl+grep check, not just curl, until the app answers ok.
-          for attempt in $(seq 1 10); do
-            echo "Attempt $attempt/10"
-            if curl --fail --silent --show-error \
-                 --max-time 120 \
-                 --output response.json \
-                 https://tally-app-knot.onrender.com/api/health/ \
-               && grep -q '"status":"ok"' response.json; then
+          # 21 Dec 2026: the 10-attempt/30s loop failed in 5m 4s, and a manual
+          # check of the same endpoint returned HTTP 429 (Too Many Requests)
+          # with a Cloudflare challenge page. Hammering a rate-limited
+          # endpoint makes it worse, so: identify ourselves, log the HTTP
+          # status of every attempt, back off exponentially, and honour
+          # Retry-After on a 429 instead of retrying on a fixed 30s timer.
+          url="https://tally-app-knot.onrender.com/api/health/"
+          wait=30
+          for attempt in $(seq 1 6); do
+            echo "Attempt $attempt/6"
+            code=$(curl --silent --show-error \
+                     --max-time 120 \
+                     --user-agent "tally-keepalive/1.0 (GitHub Actions; sahiibarora/tally-app)" \
+                     --header "Accept: application/json" \
+                     --dump-header headers.txt \
+                     --output response.json \
+                     --write-out "%{http_code}" \
+                     "$url" || echo "000")
+            echo "HTTP $code"
+            if [ "$code" = "200" ] && grep -q '"status":"ok"' response.json; then
               cat response.json
               echo "Health check passed on attempt $attempt"
               exit 0
             fi
-            echo "Not ready yet, waiting 30s..."
-            sleep 30
+            head -c 500 response.json || true
+            echo
+            if [ "$attempt" = "6" ]; then break; fi
+            if [ "$code" = "429" ]; then
+              retry_after=$(grep -i '^retry-after:' headers.txt | awk '{print $2}' | tr -d '\r' || true)
+              case "$retry_after" in ''|*[!0-9]*) retry_after="" ;; esac
+              sleep_for=${retry_after:-180}
+              echo "Rate limited (429), waiting ${sleep_for}s..."
+              sleep "$sleep_for"
+            else
+              echo "Not ready yet, waiting ${wait}s..."
+              sleep "$wait"
+              wait=$((wait * 2))
+            fi
           done
-          echo "Health check failed after 10 attempts"
-          cat response.json || true
+          echo "Health check failed after 6 attempts"
           exit 1
